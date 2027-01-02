@@ -741,17 +741,17 @@ func populateLiveTableStorageWithCollectorOptions(
 	if layers == nil || !isLiveSinkConfig(cfg) {
 		return
 	}
-	qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	clientCtx, clientCancel := context.WithTimeout(ctx, reconcileDatasetMetadataTimeout+15*time.Second)
+	defer clientCancel()
 
-	opts, closeOpts, optErr := buildLiveRESTClientOptionsWithEndpoint(qCtx, cfg, endpointOverride, credsOverride)
+	opts, closeOpts, optErr := buildLiveRESTClientOptionsWithEndpoint(clientCtx, cfg, endpointOverride, credsOverride)
 	if optErr != nil {
 		layers.BQStorageQueryNote = fmt.Sprintf("INFORMATION_SCHEMA.TABLE_STORAGE client error: %v", optErr)
 		return
 	}
 	defer closeOpts()
 
-	client, closeAll, err := newBigQueryClient(qCtx, cfg.ProjectID, opts...)
+	client, closeAll, err := newBigQueryClient(clientCtx, cfg.ProjectID, opts...)
 	if err != nil {
 		layers.BQStorageQueryNote = fmt.Sprintf("INFORMATION_SCHEMA.TABLE_STORAGE client error: %s", sanitizeStorageQueryError(err, "authentication or client initialization failed"))
 		return
@@ -763,11 +763,17 @@ func populateLiveTableStorageWithCollectorOptions(
 		loc = strings.TrimSpace(cfg.ephemeralDatasetLocation)
 	}
 	if loc == "" {
-		md, mdErr := client.Dataset(cfg.DatasetID).Metadata(qCtx)
+		mdCtx, mdCancel := context.WithTimeout(ctx, reconcileDatasetMetadataTimeout)
+		md, mdErr := client.Dataset(cfg.DatasetID).Metadata(mdCtx)
+		mdCancel()
 		if mdErr == nil && md != nil {
 			loc = strings.TrimSpace(md.Location)
 		}
 		if loc == "" {
+			if ctx.Err() != nil {
+				layers.BQStorageQueryNote = fmt.Sprintf("INFORMATION_SCHEMA.TABLE_STORAGE dataset metadata lookup failed: %s", sanitizeStorageQueryError(ctx.Err(), "request failed"))
+				return
+			}
 			if fallback := strings.TrimSpace(cfg.collectorLocation); fallback != "" {
 				loc = fallback
 			} else if mdErr != nil {
@@ -776,13 +782,16 @@ func populateLiveTableStorageWithCollectorOptions(
 			}
 		}
 	}
-	layers.discoveredLocation = loc
 	sqlText, err := tableStorageRegionSQL(cfg.ProjectID, loc)
 	if err != nil {
 		layers.BQStorageQueryNote = err.Error()
 		return
 	}
+	layers.discoveredLocation = loc
 	client.Location = loc
+
+	qCtx, qCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer qCancel()
 
 	q := client.Query(sqlText)
 	q.Location = loc

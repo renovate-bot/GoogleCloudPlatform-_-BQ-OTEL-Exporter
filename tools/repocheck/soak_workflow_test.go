@@ -199,7 +199,6 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 			"-collector-allow-live",
 			"-project=my-live-proj",
 			"-ephemeral-dataset",
-			"-location=US",
 		} {
 			if !slices.Contains(args[2:], want) {
 				return fmt.Errorf("live ephemeral invocation missing %q in %q", want, args)
@@ -207,6 +206,9 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 		}
 		if hasGoFlag(args[2:], "dataset") {
 			return fmt.Errorf("live ephemeral invocation unexpectedly passed dataset in %q", args)
+		}
+		if hasGoFlag(args[2:], "location") {
+			return fmt.Errorf("live ephemeral invocation unexpectedly passed location when BQ_LOCATION is unset in %q", args)
 		}
 		return nil
 	}
@@ -298,6 +300,75 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 		args := readLoggedArgs(t, logPath)
 		if err := verifyLiveEphemeralArgs(args); err != nil {
 			t.Error(err)
+		}
+	})
+
+	t.Run("live_mode_unset_bq_location_omits_location_flag", func(t *testing.T) {
+		env, logPath := makeStubEnv(t, map[string]string{
+			"SOAK_TARGET":  "live",
+			"SOAK_SIGNALS": "logs",
+			"BQ_PROJECT":   "my-live-proj",
+			"BQ_DATASET":   "my_regional_ds",
+		})
+		if stdout, stderr, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
+			t.Fatalf("live unset BQ_LOCATION run_collector_soak.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		args := readLoggedArgs(t, logPath)
+		if err := verifyGoTestbenchCallArgs(args, ""); err != nil {
+			t.Fatalf("live unset BQ_LOCATION invocation invalid argv: %v", err)
+		}
+		if hasGoFlag(args[2:], "location") {
+			t.Fatalf("live unset BQ_LOCATION unexpectedly forced -location in %q", args)
+		}
+	})
+
+	t.Run("live_mode_explicit_bq_location_and_cli_override", func(t *testing.T) {
+		env, logPath := makeStubEnv(t, map[string]string{
+			"SOAK_TARGET":  "live",
+			"SOAK_SIGNALS": "logs",
+			"BQ_PROJECT":   "my-live-proj",
+			"BQ_DATASET":   "my_regional_ds",
+			"BQ_LOCATION":  "europe-west4",
+		})
+		if stdout, stderr, err := runBoundedSoakBash(t, env, scriptPath); err != nil {
+			t.Fatalf("live explicit BQ_LOCATION run_collector_soak.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		args := readLoggedArgs(t, logPath)
+		if !slices.Contains(args[2:], "-location=europe-west4") {
+			t.Fatalf("live explicit BQ_LOCATION missing -location=europe-west4 in %q", args)
+		}
+
+		// Explicit CLI -location passthrough works cleanly when BQ_LOCATION is unset.
+		envCLI, logPathCLI := makeStubEnv(t, map[string]string{
+			"SOAK_TARGET":  "live",
+			"SOAK_SIGNALS": "logs",
+			"BQ_PROJECT":   "my-live-proj",
+			"BQ_DATASET":   "my_regional_ds",
+		})
+		if stdout, stderr, err := runBoundedSoakBash(t, envCLI, scriptPath, "-location=asia-northeast1"); err != nil {
+			t.Fatalf("live CLI -location passthrough failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		argsCLI := readLoggedArgs(t, logPathCLI)
+		if !slices.Contains(argsCLI[2:], "-location=asia-northeast1") {
+			t.Fatalf("live CLI -location passthrough missing -location=asia-northeast1 in %q", argsCLI)
+		}
+		if slices.Contains(argsCLI[2:], "-location=US") {
+			t.Fatalf("live CLI -location passthrough unexpectedly injected -location=US in %q", argsCLI)
+		}
+	})
+
+	t.Run("live_mode_whitespace_bq_location_rejected", func(t *testing.T) {
+		env, _ := makeStubEnv(t, map[string]string{
+			"SOAK_TARGET":  "live",
+			"SOAK_SIGNALS": "logs",
+			"BQ_PROJECT":   "my-live-proj",
+			"BQ_DATASET":   "my_regional_ds",
+			"BQ_LOCATION":  "   ",
+		})
+		_, stderr, err := runBoundedSoakBash(t, env, scriptPath)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 || !strings.Contains(stderr, "BQ_LOCATION") {
+			t.Fatalf("whitespace BQ_LOCATION err=%v stderr=%q, want exit 2 mentioning BQ_LOCATION", err, stderr)
 		}
 	})
 
@@ -3696,6 +3767,22 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 			if _, err := os.Stat(resolved); err != nil {
 				t.Errorf("deploy/soak/README.md broken relative link %q (resolved %q): %v", target, resolved, err)
 			}
+		}
+
+		// Verify docs/operator-guides/load-testbench-and-sizing.md documents that
+		// setting endpoint.url in Collector config requires endpoint.admin_url for -reconcile-bq.
+		sizingGuide := testsupport.ReadRepoText(t, "docs/operator-guides/load-testbench-and-sizing.md")
+		var reconcileRow string
+		for _, line := range strings.Split(sizingGuide, "\n") {
+			if strings.HasPrefix(line, "| `-reconcile-bq` |") {
+				reconcileRow = line
+				break
+			}
+		}
+		if reconcileRow == "" {
+			t.Error("docs/operator-guides/load-testbench-and-sizing.md missing -reconcile-bq flag table row")
+		} else if !strings.Contains(reconcileRow, "endpoint.url") || !strings.Contains(reconcileRow, "endpoint.admin_url") {
+			t.Errorf("-reconcile-bq flag row must document that endpoint.url requires endpoint.admin_url; got: %s", reconcileRow)
 		}
 	})
 

@@ -483,7 +483,14 @@ if [[ "${SOAK_TARGET}" == "live" ]]; then
     printf 'error: BQ_PROJECT must be set when SOAK_TARGET=live\n' >&2
     exit 2
   fi
-  LIVE_ARGS+=("-collector-allow-live" "-project=${BQ_PROJECT}" "-location=${BQ_LOCATION:-US}")
+  LIVE_ARGS+=("-collector-allow-live" "-project=${BQ_PROJECT}")
+  if [[ -n "${BQ_LOCATION:-}" ]]; then
+    if [[ -z "${BQ_LOCATION//[[:space:]]/}" ]]; then
+      printf 'error: BQ_LOCATION must not be whitespace-only\n' >&2
+      exit 2
+    fi
+    LIVE_ARGS+=("-location=${BQ_LOCATION}")
+  fi
   if [[ "${SOAK_EPHEMERAL_DATASET}" == "1" ]]; then
     if [[ -n "${BQ_DATASET:-}" && -n "${BQ_DATASET//[[:space:]]/}" ]]; then
       printf 'error: BQ_DATASET must not be set when SOAK_EPHEMERAL_DATASET=1\n' >&2

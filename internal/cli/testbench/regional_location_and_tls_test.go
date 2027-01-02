@@ -13,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -1967,6 +1968,96 @@ service:
 			t.Fatalf("BigQuery REST client calls = %d, want 0", got)
 		}
 	})
+
+	t.Run("isolated_relaxed_tls_flags_rejected_without_url_or_noauth", func(t *testing.T) {
+		if hasUnroutedCustomCollectorEndpoint(bigqueryexporter.EndpointConfig{}) {
+			t.Fatal("hasUnroutedCustomCollectorEndpoint(empty) = true, want false")
+		}
+		cases := []struct {
+			name     string
+			endpoint bigqueryexporter.EndpointConfig
+		}{
+			{
+				name: "endpoint_insecure_only",
+				endpoint: bigqueryexporter.EndpointConfig{
+					Insecure: true,
+				},
+			},
+			{
+				name: "endpoint_tls_insecure_only",
+				endpoint: bigqueryexporter.EndpointConfig{
+					TLS: configtls.ClientConfig{
+						Insecure: true,
+					},
+				},
+			},
+			{
+				name: "endpoint_tls_insecure_skip_verify_only",
+				endpoint: bigqueryexporter.EndpointConfig{
+					TLS: configtls.ClientConfig{
+						InsecureSkipVerify: true,
+					},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if !hasUnroutedCustomCollectorEndpoint(tc.endpoint) {
+					t.Fatalf("hasUnroutedCustomCollectorEndpoint(%+v) = false, want true", tc.endpoint)
+				}
+				withAdmin := tc.endpoint
+				withAdmin.AdminURL = "http://127.0.0.1:9050/bigquery/v2/"
+				if hasUnroutedCustomCollectorEndpoint(withAdmin) {
+					t.Fatalf("hasUnroutedCustomCollectorEndpoint(%+v) = true, want false when admin_url is set", withAdmin)
+				}
+
+				var bqClientCalls atomic.Int64
+				prevHook := newBigQueryClientHook
+				newBigQueryClientHook = func(string) error {
+					bqClientCalls.Add(1)
+					return fmt.Errorf("unexpected BigQuery REST client creation")
+				}
+				t.Cleanup(func() { newBigQueryClientHook = prevHook })
+
+				directCfg := RunnerConfig{
+					Mode:               ModeCollector,
+					CollectorBin:       testCollectorBinary(t),
+					CollectorAllowLive: true,
+					ProjectID:          "live-proj",
+					DatasetID:          "existing_ds",
+					Location:           "europe-west1",
+				}
+				if err := directCfg.Normalize(); err != nil {
+					t.Fatalf("Normalize() error = %v", err)
+				}
+				epCopy := tc.endpoint
+				if _, _, err := buildLiveRESTClientOptionsWithEndpoint(context.Background(), directCfg, &epCopy, nil); err == nil || !strings.Contains(err.Error(), "endpoint.admin_url") {
+					t.Fatalf("buildLiveRESTClientOptionsWithEndpoint() err = %v, want endpoint.admin_url rejection", err)
+				}
+				now := time.Now().UTC()
+				if _, err := reconcileBigQueryREST(context.Background(), directCfg, []bqReconcileSignalInput{
+					{
+						Signal:               "logs",
+						Table:                "otel_logs",
+						ExpectedAdmittedRows: 1,
+						WindowStart:          now.Add(-time.Minute),
+						WindowEnd:            now.Add(time.Minute),
+						CollectorEndpoint:    &epCopy,
+					},
+				}, now.Add(-time.Minute), now.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "endpoint.admin_url") {
+					t.Fatalf("reconcileBigQueryREST() err = %v, want endpoint.admin_url rejection", err)
+				}
+				layers := &ByteLayersSummary{}
+				populateLiveTableStorageWithCollectorOptions(context.Background(), directCfg, "otel_logs", &epCopy, nil, layers)
+				if !strings.Contains(layers.BQStorageQueryNote, "endpoint.admin_url") {
+					t.Fatalf("populateLiveTableStorageWithCollectorOptions() BQStorageQueryNote = %q, want endpoint.admin_url rejection", layers.BQStorageQueryNote)
+				}
+				if got := bqClientCalls.Load(); got != 0 {
+					t.Fatalf("BigQuery REST client calls = %d, want 0", got)
+				}
+			})
+		}
+	})
 }
 
 func TestNewBigQueryClientPreservesAmbientClientCertSuppression(t *testing.T) {
@@ -2808,4 +2899,400 @@ service:
 	if ds.Location != "europe-west1" {
 		t.Fatalf("fakeSrv dataset location = %q, want europe-west1 (re-seeded from Collector YAML)", ds.Location)
 	}
+}
+
+func TestTableStorageMetadataTimeoutDoesNotStarveFallbackQuery(t *testing.T) {
+	prevTimeout := reconcileDatasetMetadataTimeout
+	reconcileDatasetMetadataTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { reconcileDatasetMetadataTimeout = prevTimeout })
+
+	var (
+		metadataCalls atomic.Int64
+		queryCalls    atomic.Int64
+		querySQLMu    sync.Mutex
+		lastQuerySQL  string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/datasets/") {
+			metadataCalls.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":503,"message":"temporary unavailable"}}`))
+			return
+		}
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/queries") {
+			queryCalls.Add(1)
+			var req struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			querySQLMu.Lock()
+			lastQuerySQL = req.Query
+			querySQLMu.Unlock()
+			_, _ = w.Write([]byte(`{
+				"jobComplete": true,
+				"schema": {"fields": [
+					{"name":"total_rows","type":"INTEGER"},
+					{"name":"total_logical_bytes","type":"INTEGER"},
+					{"name":"active_physical_bytes","type":"INTEGER"},
+					{"name":"long_term_physical_bytes","type":"INTEGER"},
+					{"name":"time_travel_physical_bytes","type":"INTEGER"},
+					{"name":"fail_safe_physical_bytes","type":"INTEGER"}
+				]},
+				"rows": [{"f":[
+					{"v":"42"},{"v":"4200"},{"v":"1000"},{"v":"200"},{"v":"100"},{"v":"50"}
+				]}]
+			}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := RunnerConfig{
+		Mode:               ModeCollector,
+		CollectorBin:       testCollectorBinary(t),
+		CollectorAllowLive: true,
+		ProjectID:          "test-proj",
+		DatasetID:          "regional_ds",
+		Location:           "",
+		collectorLocation:  "europe-west1",
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("Normalize() error = %v", err)
+	}
+	ep := bigqueryexporter.EndpointConfig{
+		AdminURL:              srv.URL + "/bigquery/v2/",
+		WithoutAuthentication: true,
+	}
+
+	parentCtx, parentCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer parentCancel()
+	layers := &ByteLayersSummary{}
+	start := time.Now()
+	populateLiveTableStorageWithCollectorOptions(parentCtx, cfg, "otel_logs", &ep, nil, layers)
+	elapsed := time.Since(start)
+
+	if metadataCalls.Load() < 1 {
+		t.Fatalf("metadataCalls = %d, want >= 1", metadataCalls.Load())
+	}
+	if queryCalls.Load() < 1 {
+		t.Fatalf("queryCalls = %d, want >= 1 (BQStorageQueryNote=%q, elapsed=%v)", queryCalls.Load(), layers.BQStorageQueryNote, elapsed)
+	}
+	if layers.BQStorageQueryNote != "" {
+		t.Fatalf("BQStorageQueryNote = %q, want empty on fallback query success", layers.BQStorageQueryNote)
+	}
+	if layers.BQTotalRows != 42 || layers.BQLogicalBytes != 4200 {
+		t.Fatalf("got BQTotalRows=%d BQLogicalBytes=%d, want 42 / 4200", layers.BQTotalRows, layers.BQLogicalBytes)
+	}
+	if layers.discoveredLocation != "europe-west1" {
+		t.Fatalf("discoveredLocation = %q, want europe-west1", layers.discoveredLocation)
+	}
+	querySQLMu.Lock()
+	gotSQL := lastQuerySQL
+	querySQLMu.Unlock()
+	if !strings.Contains(gotSQL, "`test-proj.region-europe-west1.INFORMATION_SCHEMA.TABLE_STORAGE`") {
+		t.Fatalf("fallback query SQL = %q, want test-proj.region-europe-west1.INFORMATION_SCHEMA.TABLE_STORAGE", gotSQL)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("populateLiveTableStorageWithCollectorOptions took %v, expected bounded metadata timeout (~150ms) without starving query", elapsed)
+	}
+}
+
+func TestTableStorageRejectedMetadataLocationDoesNotLeakIntoEffectiveLocation(t *testing.T) {
+	const poisonedLocation = "us`.evil"
+	var queryCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/datasets/") {
+			resp, _ := json.Marshal(map[string]any{
+				"datasetReference": map[string]string{"projectId": "test-proj", "datasetId": "regional_ds"},
+				"location":         poisonedLocation,
+			})
+			_, _ = w.Write(resp)
+			return
+		}
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/queries") {
+			queryCalls.Add(1)
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	ep := bigqueryexporter.EndpointConfig{
+		AdminURL:              srv.URL + "/bigquery/v2/",
+		WithoutAuthentication: true,
+	}
+
+	for _, tc := range []struct {
+		name              string
+		collectorLocation string
+		wantEffective     string
+	}{
+		{name: "without_collector_fallback", collectorLocation: "", wantEffective: ""},
+		{name: "with_collector_fallback", collectorLocation: "europe-west4", wantEffective: "europe-west4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := RunnerConfig{
+				Mode:               ModeCollector,
+				CollectorBin:       testCollectorBinary(t),
+				CollectorAllowLive: true,
+				ProjectID:          "test-proj",
+				DatasetID:          "regional_ds",
+				Location:           "",
+				collectorLocation:  tc.collectorLocation,
+			}
+			if err := cfg.Normalize(); err != nil {
+				t.Fatalf("Normalize() error = %v", err)
+			}
+			layers := &ByteLayersSummary{}
+			populateLiveTableStorageWithCollectorOptions(context.Background(), cfg, "otel_logs", &ep, nil, layers)
+			if layers.BQStorageQueryNote == "" {
+				t.Fatal("BQStorageQueryNote = empty, want validation rejection")
+			}
+			if strings.Contains(layers.BQStorageQueryNote, "evil") || strings.Contains(layers.BQStorageQueryNote, "`") {
+				t.Fatalf("BQStorageQueryNote = %q, must not echo rejected location", layers.BQStorageQueryNote)
+			}
+			if layers.discoveredLocation != "" {
+				t.Fatalf("layers.discoveredLocation = %q, want empty after validation rejection", layers.discoveredLocation)
+			}
+			gotEff := resolveReportEffectiveLocation(cfg, []SignalResult{{ByteLayers: layers}}, nil)
+			if gotEff != tc.wantEffective {
+				t.Fatalf("resolveReportEffectiveLocation() = %q, want %q (must never leak %q)", gotEff, tc.wantEffective, poisonedLocation)
+			}
+		})
+	}
+	if queryCalls.Load() != 0 {
+		t.Fatalf("queryCalls = %d, want 0 for rejected metadata location", queryCalls.Load())
+	}
+}
+
+func TestPartialJSONReportPreservesEffectiveLocationOnFailureAndCancel(t *testing.T) {
+	t.Run("run_failure_preserves_collector_yaml_location", func(t *testing.T) {
+		collectorBin := configureCollectorHelperEnv(t, "fail_startup_with_exporter_id")
+		cfgPath := filepath.Join(t.TempDir(), "collector-partial-fail.yaml")
+		yamlBody := `receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: live-proj
+    dataset: existing_ds
+    location: europe-west4
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg := RunnerConfig{
+			Mode:               ModeCollector,
+			CollectorBin:       collectorBin,
+			CollectorConfig:    cfgPath,
+			CollectorAllowLive: true,
+			Signals:            []string{"logs"},
+			ProjectID:          "live-proj",
+			DatasetID:          "existing_ds",
+			Location:           "",
+			Duration:           100 * time.Millisecond,
+			BatchSize:          5,
+			Workers:            1,
+			StreamPoolSize:     1,
+		}
+		report, err := Run(context.Background(), cfg)
+		if err == nil {
+			t.Fatal("Run() error = nil, want simulated collector startup failure")
+		}
+		if report == nil {
+			t.Fatal("Run() returned nil report on signal failure, want partial report")
+		}
+		if report.EffectiveLocation != "europe-west4" {
+			t.Fatalf("partial report.EffectiveLocation = %q, want europe-west4", report.EffectiveLocation)
+		}
+		jsonStr, fmtErr := FormatJSON(report)
+		if fmtErr != nil {
+			t.Fatalf("FormatJSON(report) error = %v", fmtErr)
+		}
+		if !strings.Contains(jsonStr, `"effective_location": "europe-west4"`) {
+			t.Fatalf("partial report JSON missing effective_location europe-west4:\n%s", jsonStr)
+		}
+	})
+
+	t.Run("run_cancel_preserves_discovered_metadata_location", func(t *testing.T) {
+		collectorBin := configureCollectorHelperEnv(t, "live_ok")
+		runCtx, cancelRun := context.WithCancel(context.Background())
+		defer cancelRun()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/datasets/") {
+				_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"live-proj","datasetId":"existing_ds"},"location":"asia-northeast1"}`))
+				return
+			}
+			if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/queries") {
+				_, _ = w.Write([]byte(`{
+					"jobComplete": true,
+					"schema": {"fields": [
+						{"name":"total_rows","type":"INTEGER"},
+						{"name":"total_logical_bytes","type":"INTEGER"},
+						{"name":"active_physical_bytes","type":"INTEGER"},
+						{"name":"long_term_physical_bytes","type":"INTEGER"},
+						{"name":"time_travel_physical_bytes","type":"INTEGER"},
+						{"name":"fail_safe_physical_bytes","type":"INTEGER"}
+					]},
+					"rows": [{"f":[
+						{"v":"10"},{"v":"1000"},{"v":"500"},{"v":"0"},{"v":"0"},{"v":"0"}
+					]}]
+				}`))
+				cancelRun()
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "collector-partial-cancel.yaml")
+		yamlBody := fmt.Sprintf(`receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: live-proj
+    dataset: existing_ds
+    endpoint:
+      url: 127.0.0.1:1443
+      admin_url: %s
+      insecure: true
+      without_authentication: true
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+    traces:
+      receivers: [otlp]
+      exporters: [bigquery]
+`, yamlSingleQuote(srv.URL+"/bigquery/v2/"))
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg := RunnerConfig{
+			Mode:               ModeCollector,
+			CollectorBin:       collectorBin,
+			CollectorConfig:    cfgPath,
+			CollectorAllowLive: true,
+			Signals:            []string{"logs", "traces"},
+			ProjectID:          "live-proj",
+			DatasetID:          "existing_ds",
+			Location:           "",
+			Duration:           100 * time.Millisecond,
+			BatchSize:          5,
+			Workers:            1,
+			StreamPoolSize:     1,
+		}
+		report, err := Run(runCtx, cfg)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if report == nil {
+			t.Fatal("Run() returned nil report on cancellation, want partial report")
+		}
+		if report.EffectiveLocation != "asia-northeast1" {
+			t.Fatalf("canceled partial report.EffectiveLocation = %q, want asia-northeast1", report.EffectiveLocation)
+		}
+		jsonStr, fmtErr := FormatJSON(report)
+		if fmtErr != nil {
+			t.Fatalf("FormatJSON(report) error = %v", fmtErr)
+		}
+		if !strings.Contains(jsonStr, `"effective_location": "asia-northeast1"`) {
+			t.Fatalf("canceled partial report JSON missing effective_location asia-northeast1:\n%s", jsonStr)
+		}
+	})
+
+	t.Run("sweep_failure_preserves_ephemeral_location", func(t *testing.T) {
+		collectorBin := configureCollectorHelperEnv(t, "fail_startup_with_exporter_id")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/datasets") {
+				_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"live-proj","datasetId":"otel_bench_ephemeral"},"location":"US"}`))
+				return
+			}
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/tables") {
+				_, _ = w.Write([]byte(`{"tableReference":{"projectId":"live-proj","datasetId":"otel_bench_ephemeral","tableId":"otel_logs"}}`))
+				return
+			}
+			if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/datasets/") {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "collector-sweep-partial-fail.yaml")
+		yamlBody := fmt.Sprintf(`receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: live-proj
+    dataset: orig_ds
+    endpoint:
+      url: 127.0.0.1:1443
+      admin_url: %s
+      insecure: true
+      without_authentication: true
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`, yamlSingleQuote(srv.URL+"/bigquery/v2/"))
+		if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg := RunnerConfig{
+			Mode:                 ModeCollector,
+			CollectorBin:         collectorBin,
+			CollectorConfig:      cfgPath,
+			CollectorAllowLive:   true,
+			EphemeralDataset:     true,
+			KeepEphemeralDataset: false,
+			Signals:              []string{"logs"},
+			ProjectID:            "live-proj",
+			Location:             "",
+			Duration:             100 * time.Millisecond,
+			BatchSize:            5,
+			Workers:              1,
+		}
+		combined, err := RunStreamPoolSweep(context.Background(), cfg, []int{1, 2})
+		if err == nil {
+			t.Fatal("RunStreamPoolSweep() error = nil, want simulated collector startup failure")
+		}
+		if combined == nil {
+			t.Fatal("RunStreamPoolSweep() returned nil report on failure, want partial report")
+		}
+		if !combined.EphemeralDatasetDeleted {
+			t.Fatal("partial sweep report EphemeralDatasetDeleted = false, want true")
+		}
+		if combined.EffectiveLocation != "US" {
+			t.Fatalf("partial sweep report.EffectiveLocation = %q, want US", combined.EffectiveLocation)
+		}
+		jsonStr, fmtErr := FormatJSON(combined)
+		if fmtErr != nil {
+			t.Fatalf("FormatJSON(combined) error = %v", fmtErr)
+		}
+		if !strings.Contains(jsonStr, `"effective_location": "US"`) {
+			t.Fatalf("partial sweep report JSON missing effective_location US:\n%s", jsonStr)
+		}
+	})
 }

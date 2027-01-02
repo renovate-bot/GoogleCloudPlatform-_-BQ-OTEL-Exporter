@@ -42,7 +42,7 @@ OpenTelemetry Collector subprocess (`collector`).
 | `-simulate-ack-delay` | duration | `0` | Inject `FaultDelayedAck` into `bqfake` on batch 1 and every 3rd batch (supported in `bqfake` and non-live `collector` modes; rejected with `-mode=live` or `-collector-allow-live`). |
 | `-simulate-throttle-every` | int | `0` | Inject `FaultResourceExhausted` into `bqfake` every N batches (supported in `bqfake` and non-live `collector` modes; rejected with `-mode=live` or `-collector-allow-live`). |
 | `-fault-schedule` | string | `""` | Optional deterministic soak fault-injection schedule (OFF by default). Accepts named presets (`72h-ga`, `72h-ga-live`, `smoke`, `collector-smoke`) or comma-separated `<kind>@<interval>[:<duration>]` rules (`write_429`, `write_503`, `gcs_429`, `gcs_503`, `stream_drop`, `cred_refresh`, `collector_restart`; `cred_refresh` requires `-mode=bqfake`, `collector_restart` requires `-mode=collector` with persistent `file_storage`). |
-| `-reconcile-bq` | bool | `false` | Optional end-of-run BigQuery reconciliation (OFF by default) verifying 100% of admitted non-rejected records across `otel_spans_dedup`, `otel_logs_dedup`, `otel_metrics_dedup`, and `otel_quarantine` (row counts + deterministic sampled SHA-256 payload checksums), steady-state RSS drift `< 5%`, and `unresolved_results == 0`. |
+| `-reconcile-bq` | bool | `false` | Optional end-of-run BigQuery reconciliation (OFF by default) verifying 100% of admitted non-rejected records across `otel_spans_dedup`, `otel_logs_dedup`, `otel_metrics_dedup`, and `otel_quarantine` (row counts + deterministic sampled SHA-256 payload checksums), steady-state RSS drift `< 5%`, and `unresolved_results == 0`. In live `-mode=collector` runs (`-collector-allow-live`), setting `endpoint.url` (or `endpoint.without_authentication` / relaxed `endpoint.tls`) in the Collector config requires `endpoint.admin_url` for reconciliation. |
 | `-call-timeout` | duration | `0` | Optional per-batch Consume* timeout override. |
 | `-allow-partial-failures` | bool | `false` | Allow non-zero failed batches, rejected/quarantined/replayed rows, delivery shortfalls or surplus rows, collector warmup gate failures, and steady-state drain timeouts when at least one batch succeeds, at least one row is delivered/acknowledged, and (for reconciled runs) at least one submitted row identity matches (`matched_rows > 0`; strict mode requires exact submitted-vs-delivered/acknowledged equality). |
 | `-project` | string | `""` | GCP project ID (required when `-mode=live` or `-mode=collector -collector-allow-live`; defaults to loopback `bench-project` when `-mode=collector` without `-collector-allow-live`). |
@@ -252,7 +252,11 @@ reconciliation against `otel_*_dedup` and `otel_quarantine`, follow the
 dedicated runbook in [deploy/soak/README.md](../../deploy/soak/README.md).
 Both `-fault-schedule` and `-reconcile-bq` (plus `SOAK_FAULT_SCHEDULE` and
 `SOAK_RECONCILE_BQ` in `scripts/run_collector_soak.sh`) are strictly opt-in and
-default to OFF so existing scheduled CI soak workflows remain unchanged.
+default to OFF so existing scheduled CI soak workflows remain unchanged. When
+running `-reconcile-bq` in live `-mode=collector` mode (`-collector-allow-live`),
+setting `endpoint.url` (or `endpoint.without_authentication` / relaxed
+`endpoint.tls`) in the Collector config requires `endpoint.admin_url` so
+reconciliation targets the same BigQuery endpoint.
 
 ```bash
 # Fast offline fault-injection + offload + gRPC cred_refresh + reconciliation verification against bqfake

@@ -1511,6 +1511,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 		GOMAXPROCS: runtime.GOMAXPROCS(0),
 		Config:     cfg,
 	}
+	defer func() {
+		if report != nil {
+			report.EffectiveLocation = resolveReportEffectiveLocation(cfg, report.Results, report.BQReconciliation)
+		}
+	}()
 
 	if isLiveSinkConfig(cfg) && cfg.EphemeralDataset && !cfg.KeepEphemeralDataset {
 		ephemeralLoc := effectiveEphemeralDatasetLocation(cfg)
@@ -1598,7 +1603,6 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 			runErr = fmt.Errorf("BigQuery reconciliation failed: %s", strings.Join(report.BQReconciliation.Failures, "; "))
 		}
 	}
-	report.EffectiveLocation = resolveReportEffectiveLocation(cfg, report.Results, report.BQReconciliation)
 	if runErr != nil {
 		return report, runErr
 	}
@@ -1725,6 +1729,11 @@ func RunStreamPoolSweep(ctx context.Context, cfg RunnerConfig, streamPoolSizes [
 		GOMAXPROCS: runtime.GOMAXPROCS(0),
 		Config:     cfg,
 	}
+	defer func() {
+		if combined != nil {
+			combined.EffectiveLocation = resolveReportEffectiveLocation(cfg, combined.Results, combined.BQReconciliation)
+		}
+	}()
 
 	if isLiveSinkConfig(cfg) && cfg.EphemeralDataset && !cfg.KeepEphemeralDataset {
 		ephemeralLoc := effectiveEphemeralDatasetLocation(cfg)
@@ -1790,7 +1799,6 @@ func RunStreamPoolSweep(ctx context.Context, cfg RunnerConfig, streamPoolSizes [
 	if cfg.ReconcileBQ {
 		combined.BQReconciliation = aggregateBQReconciliations(cfg, combined.Results)
 	}
-	combined.EffectiveLocation = resolveReportEffectiveLocation(cfg, combined.Results, combined.BQReconciliation)
 	return combined, nil
 }
 
@@ -2639,7 +2647,6 @@ func wrapBigQueryAdminError(prefix string, err error, fallback string) error {
 }
 
 const (
-	bigQueryDefaultEndpoint         = "https://bigquery.googleapis.com/bigquery/v2/"
 	bigQueryDefaultEndpointTemplate = "https://bigquery.UNIVERSE_DOMAIN/bigquery/v2/"
 	bigQueryDefaultMTLSEndpoint     = "https://bigquery.mtls.googleapis.com/bigquery/v2/"
 )
